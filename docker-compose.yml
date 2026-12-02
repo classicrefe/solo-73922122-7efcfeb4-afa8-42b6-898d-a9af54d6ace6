@@ -1,7 +1,7 @@
 services:
   dome-dispatch:
     build: .
-    image: dome-light-dispatch:1.0.0
+    image: dome-light-dispatch:1.1.0
     container_name: dome-light-dispatch
     ports:
       - "8000:8000"
@@ -10,8 +10,16 @@ services:
       DOME_DB_PATH: /data/dome.db
       # 开放 /api/admin/reset，方便在 /docs 反复演示与自测
       DOME_ENABLE_RESET: "true"
-      # 首次启动自动载入「环形接缝 + 领单后更正被退回」演示场景
-      DOME_SEED_DEMO: "true"
+      # 首次启动自动载入「12 机环形接缝 + 全部完工工单 + 临时调暗实测」联动核查场景
+      # （在 /docs 直接 POST /api/linkage-checks 即可对比主控 12 / 备用 6 两种容量）
+      DOME_SEED_LINKAGE_DEMO: "true"
+      # 经典「领单后更正被退回」3 机演示种子关闭（其机号 1..3 与联动种子重叠）；
+      # 需要经典剧情可运行 scripts/curl_demo.sh（脚本会自行 reset 并建场景）
+      DOME_SEED_DEMO: "false"
+      # 联动核查：最多 12 台需回档；两种控台单次同步换档台数
+      DOME_LINKAGE_RESTORE_LIMIT: "12"
+      DOME_MAIN_CONSOLE_CAPACITY: "12"
+      DOME_BACKUP_CONSOLE_CAPACITY: "6"
       # 更正重算人为延时（秒）；设为 >0 可观察领单/完工不等待更正算完
       DOME_RECOMPUTE_DELAY_SECONDS: "0"
     volumes:

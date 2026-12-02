@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键自测：求解器单测 + API 流程测试 + 起真实 uvicorn 跑演示/E2E/并发脚本。
+# 一键自测：求解器/联动内核单测 + 全量 pytest + 起真实 uvicorn 跑联动核查/演示/E2E/并发脚本。
 # 用法：bash scripts/selftest.sh
 set -euo pipefail
 
@@ -19,11 +19,12 @@ export DOME_SEED_DEMO=false
 export DOME_RECOMPUTE_DELAY_SECONDS="${DOME_RECOMPUTE_DELAY_SECONDS:-1}"
 rm -f "$DOME_DB_PATH" "$DOME_DB_PATH"-wal "$DOME_DB_PATH"-shm
 
-echo "==================== 1/4 求解器单元测试 ===================="
+echo "==================== 1/4 求解器 + 联动核查内核单元测试 ===================="
 "$PY" -m unittest tests.test_solver -v
+"$PY" -m pytest tests/test_linkage.py -v
 
-echo "==================== 2/4 API 流程测试 (pytest) ===================="
-"$PY" -m pytest tests/test_api_flow.py -v
+echo "==================== 2/4 API 流程测试 (pytest，含联动核查/旧号失效) ===================="
+"$PY" -m pytest tests/ -v
 
 echo "==================== 3/4 启动真实 uvicorn (port $PORT) ===================="
 "$PY" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" > /tmp/dome-selftest-uvicorn.log 2>&1 &
@@ -44,7 +45,8 @@ for _ in $(seq 1 60); do
 done
 curl -fsS "http://127.0.0.1:$PORT/api/health" && echo
 
-echo "==================== 4/4 HTTP 脚本：演示 / E2E / 并发 ===================="
+echo "==================== 4/4 HTTP 脚本：联动核查 / 演示 / E2E / 并发 ===================="
+"$PY" scripts/linkage_demo.py --base-url "http://127.0.0.1:$PORT"
 "$PY" scripts/demo_reject_correction.py --base-url "http://127.0.0.1:$PORT"
 "$PY" scripts/e2e_checks.py --base-url "http://127.0.0.1:$PORT" --recompute-delay "$DOME_RECOMPUTE_DELAY_SECONDS"
 "$PY" scripts/concurrency_check.py --base-url "http://127.0.0.1:$PORT"

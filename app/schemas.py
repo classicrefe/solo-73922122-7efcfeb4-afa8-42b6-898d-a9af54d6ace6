@@ -77,3 +77,54 @@ class CorrectionIn(BaseModel):
 
 class ResetIn(BaseModel):
     confirm: bool = Field(default=False, description="必须为 true 才执行清空")
+
+
+class MeasurementIn(BaseModel):
+    machine_no: int = Field(ge=1, le=100_000, description="实测档位对应的机号")
+    level: int = Field(description="现场实测档位（整数；临时调暗后的当前档，可为范围外读数）")
+
+
+class MeasurementsBulkIn(BaseModel):
+    readings: list[MeasurementIn] = Field(
+        min_length=1, max_length=config.MAX_PROJECTORS,
+        description="全场实测档位读数（按机号 upsert，重复机号以最后一条为准）",
+    )
+
+
+class LinkageCheckIn(BaseModel):
+    readings: Optional[list[MeasurementIn]] = Field(
+        default=None, max_length=config.MAX_PROJECTORS,
+        description="可选：随核查一并提交的全场实测档位（先 upsert 为最新现场读数，再核查）",
+    )
+    measurements: Optional[dict[str, int]] = Field(
+        default=None,
+        description="可选：实测档位字典 {\"机号\": 档位}，与 readings 等价（readings 优先）",
+    )
+    console_ids: Optional[list[str]] = Field(
+        default=None, max_length=16,
+        description="可选：只对比这些控台 id（main/backup）；缺省对比配置中的全部控台",
+    )
+    capacity_overrides: Optional[dict[str, int]] = Field(
+        default=None,
+        description="可选：临时覆盖控台单次容量，如 {\"backup\": 8}，用于在 /docs 对比不同容量",
+    )
+    note: Optional[str] = Field(default=None, max_length=500, description="核查备注（随核查号留痕）")
+
+    @model_validator(mode="after")
+    def _check_capacity(self) -> "LinkageCheckIn":
+        if self.capacity_overrides:
+            for cid, cap in self.capacity_overrides.items():
+                if not isinstance(cid, str) or not (1 <= int(cap) <= config.MAX_PROJECTORS):
+                    raise ValueError(
+                        f"控台容量覆盖非法：{cid}={cap}，容量须为 1..{config.MAX_PROJECTORS} 的整数"
+                    )
+        if self.console_ids:
+            if len(set(self.console_ids)) != len(self.console_ids):
+                raise ValueError("console_ids 不能重复")
+        if self.measurements is not None:
+            for no, level in self.measurements.items():
+                if not (1 <= int(no) <= 100_000):
+                    raise ValueError(f"实测字典机号非法：{no}")
+                if not isinstance(level, int):
+                    raise ValueError(f"实测档位必须是整数：机号 {no}")
+        return self

@@ -19,7 +19,19 @@ from fastapi.responses import JSONResponse
 
 from . import config, storage
 from .errors import DomainError
-from .schemas import CompleteIn, CorrectionIn, DispatchIn, ProjectorIn, ProjectorsBulkIn, ResetIn, SeamIn, SeamsBulkIn
+from .schemas import (
+    CompleteIn,
+    CorrectionIn,
+    DispatchIn,
+    LinkageCheckIn,
+    MeasurementIn,
+    MeasurementsBulkIn,
+    ProjectorIn,
+    ProjectorsBulkIn,
+    ResetIn,
+    SeamIn,
+    SeamsBulkIn,
+)
 from .worker import CorrectionWorker
 
 logging.basicConfig(
@@ -35,17 +47,54 @@ async def lifespan(app: FastAPI):
     seeded = False
     if config.SEED_DEMO:
         seeded = storage.seed_demo_if_empty()
+    linkage_seeded = False
+    if config.SEED_LINKAGE_DEMO:
+        linkage_seeded = storage.seed_linkage_scenario_if_empty()
     worker = CorrectionWorker()
     worker.start()
     app.state.worker = worker
     app.state.seeded_demo = seeded
+    app.state.seeded_linkage = linkage_seeded
     log.info(
-        "%s v%s ready | db=%s reset=%s seed=%s recompute_delay=%.2fs",
+        "%s v%s ready | db=%s reset=%s seed=%s linkage_seed=%s recompute_delay=%.2fs "
+        "consoles=%s",
         config.APP_NAME, config.APP_VERSION, config.DB_PATH,
-        config.ENABLE_RESET, config.SEED_DEMO, config.RECOMPUTE_DELAY_SECONDS,
+        config.ENABLE_RESET, config.SEED_DEMO, linkage_seeded, config.RECOMPUTE_DELAY_SECONDS,
+        [(c["console_id"], c["capacity"]) for c in config.CONSOLES],
     )
     yield
     worker.stop()
+
+
+TAGS_METADATA = [
+    {"name": "meta", "description": "服务信息与健康检查"},
+    {"name": "query", "description": "全场快照与查询"},
+    {"name": "admin", "description": "全场重置（受 DOME_ENABLE_RESET 门控）"},
+    {"name": "projectors", "description": "机位（投影机）档位范围录入"},
+    {"name": "seams", "description": "生效接缝与接缝更正"},
+    {"name": "orders", "description": "工单领单、完工与查询"},
+    {"name": "corrections", "description": "接缝更正单与后台作业"},
+    {
+        "name": "measurements",
+        "description": "全场实测档位（临时调暗后的现场读数）录入与查询",
+    },
+    {
+        "name": "linkage",
+        "description": (
+            "**联动核查**：换用备用控台前，确认能否把临时调暗的机位按工单档位、"
+            "每台只切一次地分批恢复。\n\n"
+            "流程：① 录入实测档位 `POST /api/measurements/bulk`；"
+            "② 各机工单完工后 `POST /api/linkage-checks` 发起核查，得到核查号 `LC-xxxx` "
+            "与完整计划（不限容量下的强制同批组 → 最少单次同步台数 → 主控/备用控台容量裁定）；"
+            "③ `GET /api/linkage-checks/{LC-xxxx}` 按号查验。\n\n"
+            "核查基于发起时的同一份已提交配置快照；之后新增机位/接缝、接缝更正生效或全场重置，"
+            "旧号返回 `409 LINKAGE_CHECK_STALE`；被退回的更正不影响旧号；公差改回原值也仍使旧号失效。\n\n"
+            "两种控台容量由环境变量 `DOME_MAIN_CONSOLE_CAPACITY`（默认 12）与 "
+            "`DOME_BACKUP_CONSOLE_CAPACITY`（默认 6）配置，也可用请求体 "
+            "`capacity_overrides` 在本页临时对比任意容量；`GET /api/consoles` 查看档案。"
+        ),
+    },
+]
 
 
 app = FastAPI(
@@ -59,9 +108,13 @@ app = FastAPI(
         "取离当前最近者；无解则提示且不发单；\n"
         "- 已发档位固定，重领返回原单；报完工不分先后、可重复；\n"
         "- 接缝更正先过「已发档位相容闸门」，不相容即退回（原接缝/工单照用），"
-        "相容则入队后台重算应用；领单与完工不等待更正算完。"
+        "相容则入队后台重算应用；领单与完工不等待更正算完；\n"
+        "- **联动核查（新）**：各机完工后录入全场实测档位，核查备用控台能否把"
+        "临时调暗机位按工单档位分批回档：SCC 求任何合法次序都必须同批的机位组、"
+        "给出最少同步台数并对比两种控台容量；核查号按号查验，配置变更即失效。"
     ),
     lifespan=lifespan,
+    openapi_tags=TAGS_METADATA,
 )
 
 
@@ -84,7 +137,12 @@ def root() -> dict[str, Any]:
         "docs": "/docs",
         "health": "/api/health",
         "max_projectors": config.MAX_PROJECTORS,
+        "linkage_restore_limit": config.LINKAGE_RESTORE_LIMIT,
+        "consoles": [{"console_id": c["console_id"], "name": c["name"], "capacity": c["capacity"]}
+                     for c in config.CONSOLES],
+        "linkage_checks": "/api/linkage-checks",
         "demo_seeded": getattr(app.state, "seeded_demo", False),
+        "linkage_demo_seeded": getattr(app.state, "seeded_linkage", False),
     }
 
 
@@ -111,7 +169,7 @@ def admin_reset(body: ResetIn) -> dict[str, Any]:
     if not body.confirm:
         raise DomainError(400, "CONFIRM_REQUIRED", "请在请求体中传 {\"confirm\": true} 以确认清空")
     storage.reset_all()
-    return {"ok": True, "message": "全场数据已清空（投影机、接缝、工单、更正、作业）"}
+    return {"ok": True, "message": "全场数据已清空（投影机、接缝、工单、更正、作业、实测档位）；历史联动核查号保留但已随版本推进失效"}
 
 
 # ---------------------------------------------------------------- 投影机
@@ -248,3 +306,91 @@ def get_correction(correction_id: int) -> dict[str, Any]:
 @app.get("/api/jobs", tags=["corrections"], summary="列出后台作业")
 def list_jobs() -> dict[str, Any]:
     return {"ok": True, "jobs": storage.list_jobs()}
+
+
+# ---------------------------------------------------------------- 控台档案
+
+@app.get("/api/consoles", tags=["linkage"], summary="两种控台档案：单次能同步换档的台数与联动核查上限")
+def list_consoles() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "restore_limit": config.LINKAGE_RESTORE_LIMIT,
+        "consoles": [dict(c) for c in config.CONSOLES],
+        "note": (
+            "容量可用环境变量 DOME_MAIN_CONSOLE_CAPACITY / DOME_BACKUP_CONSOLE_CAPACITY 配置；"
+            "POST /api/linkage-checks 的 capacity_overrides 可在单次核查中临时对比其他容量。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------- 全场实测档位
+
+@app.post("/api/measurements/bulk", tags=["measurements"], status_code=201,
+          summary="批量录入/更新全场实测档位（按机号 upsert）")
+def create_measurements_bulk(body: MeasurementsBulkIn) -> dict[str, Any]:
+    items = [m.model_dump() for m in body.readings]
+    measurements = storage.upsert_measurements(items)
+    return {"ok": True, "upserted": len(items), "measurements": measurements}
+
+
+@app.post("/api/measurements", tags=["measurements"], status_code=201,
+          summary="录入/更新单台机位的实测档位")
+def create_measurement(body: MeasurementIn) -> dict[str, Any]:
+    storage.upsert_measurements([body.model_dump()])
+    measurement = next(
+        m for m in storage.list_measurements() if m["machine_no"] == body.machine_no
+    )
+    return {"ok": True, "measurement": measurement}
+
+
+@app.get("/api/measurements", tags=["measurements"], summary="列出全部全场实测档位")
+def list_measurements() -> dict[str, Any]:
+    measurements = storage.list_measurements()
+    return {"ok": True, "count": len(measurements), "measurements": measurements}
+
+
+# ---------------------------------------------------------------- 联动核查
+
+@app.post("/api/linkage-checks", tags=["linkage"], status_code=201,
+          summary="发起联动核查：强制同批组、最少同步台数、两控台容量裁定（签发核查号）")
+@app.post("/api/linkage/verify", tags=["linkage"], status_code=201,
+          summary="发起联动核查（别名路径，请求/响应与 POST /api/linkage-checks 完全相同）")
+def create_linkage_check(body: LinkageCheckIn) -> dict[str, Any]:
+    if body.readings:
+        readings = [m.model_dump() for m in body.readings]
+    elif body.measurements:
+        readings = [{"machine_no": int(no), "level": int(level)}
+                    for no, level in body.measurements.items()]
+    else:
+        readings = None
+    check = storage.create_linkage_check(
+        readings=readings,
+        console_ids=body.console_ids,
+        capacity_overrides=body.capacity_overrides,
+        note=body.note,
+    )
+    result = check["result"]
+    decision = result.get("decision", {})
+    return {
+        "ok": True,
+        "message": (
+            f"联动核查 {check['check_no']} 已签发："
+            f"需回档 {result['restore_count']} 台，最少需同步 {result['minimum_sync_count']} 台；"
+            f"备用控台结论：{decision.get('summary', result['status'])}"
+        ),
+        "check_no": check["check_no"],
+        "check": check,
+        "follow": f"GET /api/linkage-checks/{check['check_no']} 按号查验",
+    }
+
+
+@app.get("/api/linkage-checks", tags=["linkage"], summary="列出最近的联动核查号及其有效性")
+def list_linkage_checks() -> dict[str, Any]:
+    return {"ok": True, **storage.list_linkage_checks()}
+
+
+@app.get("/api/linkage-checks/{check_ref}", tags=["linkage"],
+         summary="按号查验联动核查结果（LC-0001 / 数字 id；配置变更后旧号 409 失效）")
+def get_linkage_check(check_ref: str) -> dict[str, Any]:
+    check = storage.get_linkage_check(check_ref)
+    return {"ok": True, "check": check}

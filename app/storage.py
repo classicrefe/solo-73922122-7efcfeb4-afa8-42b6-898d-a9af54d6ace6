@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config, demo
+from . import config, demo, linkage, linkage_demo
 from .errors import CorrectionRejected, DomainError
 from .solver import Projector, Seam, nearest_choice, conflict_report, solve_assignment
 
@@ -96,6 +96,39 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+-- 全场实测档位（临时调暗后的现场读数），按机号 upsert
+CREATE TABLE IF NOT EXISTS measurements (
+    machine_no INTEGER PRIMARY KEY,
+    level      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 站点配置版本号：机位/接缝新增、更正生效、全场重置都会 +1；
+-- 联动核查号记录发起时的版本，版本前进即旧号失效。
+CREATE TABLE IF NOT EXISTS site_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS site_revision_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    revision    INTEGER NOT NULL,
+    reason      TEXT NOT NULL,
+    detail_json TEXT,
+    created_at  TEXT NOT NULL
+);
+
+-- 联动核查单（按号查验的凭据；重置不删除历史核查单，只推进版本使旧号失效）
+CREATE TABLE IF NOT EXISTS linkage_checks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    check_no        TEXT NOT NULL UNIQUE,
+    config_revision INTEGER NOT NULL,
+    note            TEXT,
+    snapshot_json   TEXT NOT NULL,
+    result_json     TEXT NOT NULL,
+    created_at      TEXT NOT NULL
 );
 """
 
@@ -246,6 +279,95 @@ def _next_seq(conn: sqlite3.Connection, key: str) -> int:
     return seq
 
 
+# ---------------------------------------------------------------- 站点配置版本
+
+def current_revision(conn: sqlite3.Connection) -> int:
+    """当前现场配置版本号（无记录视为 0）。"""
+    row = conn.execute("SELECT value FROM site_state WHERE key='site_revision'").fetchone()
+    return int(row["value"]) if row is not None else 0
+
+
+def bump_site_revision(conn: sqlite3.Connection, reason: str, detail: Optional[dict[str, Any]] = None) -> int:
+    """在当前写事务内把配置版本 +1 并留痕。
+
+    触发点严格限定为：新增机位、新增接缝、接缝更正生效、全场重置。
+    退回（rejected）的更正不改动接缝，因此不调用本函数，不影响已发核查号。
+    实测档位录入属于读数而非约束配置，也不推进版本。
+    """
+    rev = current_revision(conn) + 1
+    ts = now_ts()
+    conn.execute(
+        "INSERT INTO site_state(key, value) VALUES('site_revision', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(rev),),
+    )
+    conn.execute(
+        "INSERT INTO site_revision_log(revision, reason, detail_json, created_at) VALUES(?, ?, ?, ?)",
+        (rev, reason, json.dumps(detail, ensure_ascii=False) if detail is not None else None, ts),
+    )
+    return rev
+
+
+def latest_revision_event(conn: sqlite3.Connection) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT revision, reason, detail_json, created_at FROM site_revision_log "
+        "ORDER BY revision DESC, id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "revision": row["revision"],
+        "reason": row["reason"],
+        "detail": json.loads(row["detail_json"]) if row["detail_json"] else None,
+        "created_at": row["created_at"],
+    }
+
+
+# ---------------------------------------------------------------- 实测档位
+
+def upsert_measurements(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """批量录入/更新全场实测档位（按机号 upsert）。不推进配置版本。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        ts = now_ts()
+        for it in items:
+            no = int(it["machine_no"])
+            level = int(it["level"])
+            conn.execute(
+                "INSERT INTO measurements(machine_no, level, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(machine_no) DO UPDATE SET level=excluded.level, updated_at=excluded.updated_at",
+                (no, level, ts),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return list_measurements()
+
+
+def load_measurements(conn: sqlite3.Connection) -> dict[int, int]:
+    rows = conn.execute("SELECT machine_no, level FROM measurements").fetchall()
+    return {int(r["machine_no"]): int(r["level"]) for r in rows}
+
+
+def list_measurements() -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT machine_no, level, updated_at FROM measurements ORDER BY machine_no"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def measurement_out(r: sqlite3.Row) -> dict[str, Any]:
+    return {"machine_no": r["machine_no"], "level": r["level"], "updated_at": r["updated_at"]}
+
+
 # ---------------------------------------------------------------- 录入
 
 def add_projectors(items: list[dict[str, int]]) -> list[dict[str, Any]]:
@@ -275,6 +397,7 @@ def add_projectors(items: list[dict[str, int]]) -> list[dict[str, Any]]:
                 "INSERT INTO projectors(machine_no, lo, hi, created_at) VALUES(?,?,?,?)",
                 (no, lo, hi, ts),
             )
+        bump_site_revision(conn, "projector_added", {"machine_nos": [int(it["machine_no"]) for it in items]})
         conn.commit()
     except Exception:
         conn.rollback()
@@ -314,6 +437,7 @@ def add_seams(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 (max_ord, a, b, dmin, dmax, ts, ts),
             )
             created.append(int(cur.lastrowid))
+        bump_site_revision(conn, "seam_added", {"seam_ids": created, "count": len(created)})
         conn.commit()
     except Exception:
         conn.rollback()
@@ -424,8 +548,10 @@ def state_snapshot() -> dict[str, Any]:
             "projectors": [projector_out(r) for r in conn.execute("SELECT * FROM projectors ORDER BY machine_no").fetchall()],
             "seams": [seam_out(r) for r in conn.execute("SELECT * FROM seams WHERE status='active' ORDER BY ordinal, id").fetchall()],
             "orders": [order_out(r) for r in conn.execute("SELECT * FROM orders ORDER BY id").fetchall()],
+            "measurements": [measurement_out(r) for r in conn.execute("SELECT * FROM measurements ORDER BY machine_no").fetchall()],
             "corrections": [correction_out(r) for r in conn.execute("SELECT * FROM corrections ORDER BY id DESC").fetchall()[:50]],
             "jobs": [job_out(r) for r in conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 50").fetchall()],
+            "site_revision": current_revision(conn),
         }
     finally:
         conn.close()
@@ -781,6 +907,18 @@ def run_correction_job(job_id: int) -> None:
                 "WHERE id=?",
                 (after["a"], after["b"], after["dmin"], after["dmax"], corr["id"], ts, target_id),
             )
+            # 接缝更正真正生效（无论改后数值是否与原值相同，例如改回公差）都推进版本，
+            # 使此前签发的联动核查号失效；被退回的更正走另一分支，不会到这里。
+            bump_site_revision(
+                conn,
+                "seam_correction_applied",
+                {
+                    "correction_id": corr["id"],
+                    "correction_no": corr["correction_no"],
+                    "seam_id": target_id,
+                    "after": after,
+                },
+            )
             snapshot = {"reference_assignment": assignment, "recomputed_at": ts}
             conn.execute(
                 "UPDATE corrections SET status='applied', applied_at=?, decided_at=COALESCE(decided_at, ?), "
@@ -817,16 +955,20 @@ def reset_all() -> None:
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        for table in ("corrections", "jobs", "orders", "seams", "projectors", "meta"):
+        # 业务数据与实测读数全部清空；meta 中的 WO/CR 序号随之归零（既有语义）。
+        for table in ("corrections", "jobs", "orders", "seams", "projectors", "measurements", "meta"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
+        # 保留 linkage_checks 历史核查单与 site_state / 版本留痕：
+        # 推进配置版本并记录 reset 事件，使所有旧核查号按「旧号失效」处理。
+        bump_site_revision(conn, "venue_reset", {"reset": True})
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    log.info("all venue data reset")
+    log.info("all venue data reset (linkage check records retained, revision advanced)")
 
 
 def seed_demo_if_empty() -> bool:
@@ -857,6 +999,363 @@ def seed_demo_if_empty() -> bool:
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def seed_linkage_scenario_if_empty() -> bool:
+    """库为空时载入联动核查演示场景（12 机环形 + 全部完工工单 + 实测调暗）。
+
+    供 Docker Compose /docs 开箱对比两种控台容量使用；与经典领单演示种子
+    互斥（任一投影机已存在即跳过）。
+    """
+    conn = connect()
+    try:
+        count = conn.execute("SELECT COUNT(*) AS c FROM projectors").fetchone()["c"]
+        if count > 0:
+            return False
+        conn.execute("BEGIN IMMEDIATE")
+        ts = now_ts()
+        for p in linkage_demo.LINKAGE_DEMO_PROJECTORS:
+            conn.execute(
+                "INSERT INTO projectors(machine_no, lo, hi, created_at) VALUES(?,?,?,?)",
+                (p["machine_no"], p["lo"], p["hi"], ts),
+            )
+        ordinal = 0
+        for s in linkage_demo.LINKAGE_DEMO_SEAMS:
+            ordinal += 1
+            conn.execute(
+                "INSERT INTO seams(ordinal, a, b, dmin, dmax, version, status, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,1,'active',?,?)",
+                (ordinal, s["a"], s["b"], s["dmin"], s["dmax"], ts, ts),
+            )
+        for no, gear in linkage_demo.LINKAGE_DEMO_TARGET_GEARS.items():
+            order_no = f"WO-LC-{no:04d}"
+            conn.execute(
+                "INSERT INTO orders(order_no, machine_no, current_level, dispatch_gear, distance, "
+                "feasible_lo, feasible_hi, status, created_at, dispatched_at, completed_at) "
+                "VALUES(?,?,?,?,?,?,?,'completed',?,?,?)",
+                (order_no, no, gear, gear, 0, 0, linkage_demo.LINKAGE_DEMO_LEVEL_RANGE[1], ts, ts, ts),
+            )
+        for no, level in linkage_demo.LINKAGE_DEMO_MEASURED_LEVELS.items():
+            conn.execute(
+                "INSERT INTO measurements(machine_no, level, updated_at) VALUES(?,?,?)",
+                (no, level, ts),
+            )
+        conn.commit()
+        log.info(
+            "linkage demo seeded: %d projectors, %d ring seams, %d completed orders, %d readings "
+            "(T=%s M=%s)",
+            linkage_demo.LINKAGE_DEMO_MACHINE_COUNT,
+            len(linkage_demo.LINKAGE_DEMO_SEAMS),
+            len(linkage_demo.LINKAGE_DEMO_TARGET_GEARS),
+            len(linkage_demo.LINKAGE_DEMO_MEASURED_LEVELS),
+            linkage_demo.LINKAGE_DEMO_TARGET_GEAR,
+            linkage_demo.LINKAGE_DEMO_MEASURED_LEVEL,
+        )
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 联动核查
+
+def _resolve_console_specs(
+    console_ids: Optional[list[str]] = None,
+    capacity_overrides: Optional[dict[str, int]] = None,
+) -> list[dict[str, Any]]:
+    """从 config.CONSOLES 取控台档案，按 id 过滤并应用临时容量覆盖。
+
+    覆盖中出现的未知控台 id 会作为临时自定义控台追加，便于在 /docs 对比
+    任意容量；未知的 console_ids 过滤目标则直接 422。
+    """
+    specs: list[dict[str, Any]] = [dict(c) for c in config.CONSOLES]
+    if console_ids:
+        wanted = [str(c) for c in console_ids]
+        by_id = {str(c["console_id"]): c for c in specs}
+        missing = [cid for cid in wanted if cid not in by_id]
+        if missing:
+            raise DomainError(
+                422,
+                "UNKNOWN_CONSOLE",
+                f"未知控台 id：{missing}；可选控台：{[c['console_id'] for c in specs]}",
+                details={"known": [c["console_id"] for c in specs]},
+            )
+        specs = [by_id[cid] for cid in dict.fromkeys(wanted)]
+    if capacity_overrides:
+        known = {str(c["console_id"]) for c in specs}
+        for cid, cap in capacity_overrides.items():
+            cap_i = int(cap)
+            for c in specs:
+                if str(c["console_id"]) == str(cid):
+                    c["capacity"] = cap_i
+                    break
+            else:
+                specs.append(
+                    {
+                        "console_id": str(cid),
+                        "name": f"临时控台({cid})",
+                        "role": "custom",
+                        "capacity": cap_i,
+                    }
+                )
+    return specs
+
+
+def linkage_check_out(r: sqlite3.Row, *, number_valid: Optional[bool] = None,
+                       current_revision: Optional[int] = None) -> dict[str, Any]:
+    out = {
+        "id": r["id"],
+        "check_no": r["check_no"],
+        "config_revision": r["config_revision"],
+        "note": r["note"],
+        "created_at": r["created_at"],
+        "snapshot": json.loads(r["snapshot_json"]),
+        "result": json.loads(r["result_json"]),
+    }
+    if number_valid is not None:
+        out["number_valid"] = number_valid
+    if current_revision is not None:
+        out["current_revision"] = current_revision
+    return out
+
+
+def create_linkage_check(
+    *,
+    readings: Optional[list[dict[str, Any]]] = None,
+    console_ids: Optional[list[str]] = None,
+    capacity_overrides: Optional[dict[str, int]] = None,
+    note: Optional[str] = None,
+) -> dict[str, Any]:
+    """在单个 IMMEDIATE 事务内读取同一份已提交现场配置、完成核查并落核查号。
+
+    核查计算是纯函数、毫秒级；核查单持久化冻结输入快照与结果。创建核查号
+    本身不推进配置版本（否则新号会立即自失效）。
+    """
+    specs = _resolve_console_specs(console_ids, capacity_overrides)
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # 可选：随核查提交的实测读数，在同一事务内 upsert，保证「同一份配置」。
+        if readings:
+            ts = now_ts()
+            for it in readings:
+                no = int(it["machine_no"])
+                level = int(it["level"])
+                conn.execute(
+                    "INSERT INTO measurements(machine_no, level, updated_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(machine_no) DO UPDATE SET level=excluded.level, "
+                    "updated_at=excluded.updated_at",
+                    (no, level, ts),
+                )
+
+        pmap = load_projectors(conn)
+        seams = load_active_seams(conn)
+        order_rows = conn.execute("SELECT * FROM orders ORDER BY machine_no").fetchall()
+        orders_by_machine = {int(r["machine_no"]): r for r in order_rows}
+        measurements = load_measurements(conn)
+
+        if not pmap:
+            raise DomainError(
+                409,
+                "LINKAGE_PRECONDITION_FAILED",
+                "尚未录入任何机位（投影机），无法进行联动核查；请先录入机位范围与接缝。",
+                details={"missing_order_machines": [], "incomplete_order_machines": []},
+            )
+
+        missing_orders = sorted(no for no in pmap if no not in orders_by_machine)
+        incomplete = sorted(
+            no for no in pmap
+            if no in orders_by_machine and orders_by_machine[no]["status"] != "completed"
+        )
+        if missing_orders or incomplete:
+            raise DomainError(
+                409,
+                "LINKAGE_PRECONDITION_FAILED",
+                "联动核查要求各机都有已完工工单；请先完成全部工单报完工后再核查。",
+                details={
+                    "missing_order_machines": missing_orders,
+                    "incomplete_order_machines": incomplete,
+                    "hint": "POST /api/orders/complete {\"machine_no\": 机号} 可报完工（幂等）",
+                },
+            )
+
+        target_gears = {no: int(orders_by_machine[no]["dispatch_gear"]) for no in pmap}
+        result = linkage.analyze_linkage(
+            projectors=pmap,
+            seams=seams,
+            target_gears=target_gears,
+            measured_levels=measurements,
+            consoles=specs,
+            restore_limit=config.LINKAGE_RESTORE_LIMIT,
+        )
+
+        if result["restore_count"] > config.LINKAGE_RESTORE_LIMIT:
+            raise DomainError(
+                409,
+                "RESTORE_SET_LIMIT",
+                f"需回档机位 {result['restore_count']} 台，超过联动核查上限 "
+                f"{config.LINKAGE_RESTORE_LIMIT} 台（每台只切一次的同批模型最多覆盖该数量）。",
+                details={
+                    "restore_count": result["restore_count"],
+                    "restore_limit": config.LINKAGE_RESTORE_LIMIT,
+                    "restore_set": result["restore_set"],
+                },
+            )
+
+        rev = current_revision(conn)
+        seq_row = conn.execute("SELECT value FROM site_state WHERE key='linkage_check_seq'").fetchone()
+        seq = int(seq_row["value"]) + 1 if seq_row is not None else 1
+        conn.execute(
+            "INSERT INTO site_state(key, value) VALUES('linkage_check_seq', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(seq),),
+        )
+        check_no = f"LC-{seq:04d}"
+        ts = now_ts()
+
+        snapshot = {
+            "projectors": [
+                {"machine_no": p.machine_no, "lo": p.lo, "hi": p.hi}
+                for p in sorted(pmap.values(), key=lambda p: p.machine_no)
+            ],
+            "seams": [
+                {
+                    "id": s.id, "ordinal": s.ordinal, "a": s.a, "b": s.b,
+                    "dmin": s.dmin, "dmax": s.dmax, "version": s.version,
+                }
+                for s in seams
+            ],
+            "orders": [
+                {
+                    "machine_no": r["machine_no"],
+                    "order_no": r["order_no"],
+                    "dispatch_gear": r["dispatch_gear"],
+                    "status": r["status"],
+                }
+                for r in order_rows
+            ],
+            "measurements": measurements,
+            "console_specs": specs,
+            "restore_limit": config.LINKAGE_RESTORE_LIMIT,
+        }
+
+        cur = conn.execute(
+            "INSERT INTO linkage_checks(check_no, config_revision, note, snapshot_json, result_json, created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                check_no,
+                rev,
+                note,
+                json.dumps(snapshot, ensure_ascii=False),
+                json.dumps(result, ensure_ascii=False),
+                ts,
+            ),
+        )
+        check_id = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM linkage_checks WHERE id=?", (check_id,)).fetchone()
+        conn.commit()
+        log.info(
+            "linkage check %s issued rev=%s restore=%s min_sync=%s backup_capable=%s",
+            check_no, rev, result["restore_count"], result["minimum_sync_count"],
+            result.get("decision", {}).get("backup_capable"),
+        )
+        return linkage_check_out(row, number_valid=True, current_revision=rev)
+    except DomainError:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _find_check_row(conn: sqlite3.Connection, ref: str) -> Optional[sqlite3.Row]:
+    row = conn.execute("SELECT * FROM linkage_checks WHERE check_no=?", (str(ref),)).fetchone()
+    if row is not None:
+        return row
+    if str(ref).isdigit():
+        n = int(ref)
+        return conn.execute(
+            "SELECT * FROM linkage_checks WHERE id=? OR check_no=?", (n, f"LC-{n:04d}")
+        ).fetchone()
+    return None
+
+
+def get_linkage_check(ref: str) -> dict[str, Any]:
+    """按核查号（LC-0001 / 数字 id / 序号）查验结果。
+
+    若发起后现场配置版本已前进（新增机位/接缝、更正生效、全场重置），
+    旧号立即失效：返回 409 LINKAGE_CHECK_STALE 并附最近变更原因。
+    """
+    conn = connect()
+    try:
+        row = _find_check_row(conn, ref)
+        if row is None:
+            raise DomainError(404, "LINKAGE_CHECK_NOT_FOUND", f"联动核查号 {ref} 不存在")
+        rev = current_revision(conn)
+        if int(row["config_revision"]) != rev:
+            event = latest_revision_event(conn)
+            result = json.loads(row["result_json"])
+            raise DomainError(
+                409,
+                "LINKAGE_CHECK_STALE",
+                f"核查号 {row['check_no']} 已失效：发起后现场配置发生变更"
+                f"（版本 {row['config_revision']} → {rev}），请用当前配置重新发起联动核查。",
+                details={
+                    "check_no": row["check_no"],
+                    "check_id": row["id"],
+                    "created_revision": int(row["config_revision"]),
+                    "current_revision": rev,
+                    "latest_change": event,
+                    "frozen_summary": {
+                        "status": result.get("status"),
+                        "restore_count": result.get("restore_count"),
+                        "minimum_sync_count": result.get("minimum_sync_count"),
+                        "backup_decision": result.get("decision", {}),
+                    },
+                    "hint": "旧号结果是发起时刻的冻结快照；本接口不返回旧计划，请重新 POST /api/linkage-checks",
+                },
+            )
+        return linkage_check_out(row, number_valid=True, current_revision=rev)
+    finally:
+        conn.close()
+
+
+def list_linkage_checks(limit: int = 50) -> dict[str, Any]:
+    conn = connect()
+    try:
+        rev = current_revision(conn)
+        rows = conn.execute(
+            "SELECT * FROM linkage_checks ORDER BY id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            result = json.loads(r["result_json"])
+            items.append(
+                {
+                    "id": r["id"],
+                    "check_no": r["check_no"],
+                    "created_at": r["created_at"],
+                    "note": r["note"],
+                    "config_revision": r["config_revision"],
+                    "current_revision": rev,
+                    "number_valid": int(r["config_revision"]) == rev,
+                    "status": result.get("status"),
+                    "restore_count": result.get("restore_count"),
+                    "minimum_sync_count": result.get("minimum_sync_count"),
+                    "backup_capable": result.get("decision", {}).get("backup_capable"),
+                }
+            )
+        return {"count": len(items), "current_revision": rev, "checks": items}
     finally:
         conn.close()
 
